@@ -1,0 +1,6 @@
+/// Lists every tool call a small TypeScript program would make, or refuses the program.
+Package {
+    name: "codemode"
+    src: "."
+    entry: "codemode.main"
+}

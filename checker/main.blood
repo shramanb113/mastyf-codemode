@@ -1,0 +1,513 @@
+/// Reads a program on stdin and prints, as JSON, every tool call it will make with its exact
+/// arguments. It understands a small slice of TypeScript and refuses everything else, so an
+/// unknown construct can never hide a call.
+namespace codemode
+
+priv const MAX_SOURCE: u64 = 20000
+priv const MAX_DEPTH: u64 = 40
+
+priv enum Kind {
+    Name
+    Text
+    Number
+    Punct
+    End
+}
+
+priv struct Token {
+    kind: Kind,
+    text: str,
+    newline_before: bool,
+}
+
+/// What is known about an expression: its JSON text when every part of it is written in the program.
+priv struct Val {
+    literal: bool,
+    json: str,
+}
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    at: u64,
+    names: Vec<str>,
+    values: Vec<str>,
+    literal: Vec<bool>,
+    calls: Vec<str>,
+    error: str,
+    depth: u64,
+    in_lambda: bool,
+}
+
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn peek(src: str, i: u64) -> u8 {
+    if i < src.len() { src.byte(i) } else { 0u8 }
+}
+
+priv fn part(src: str, from: u64, to: u64) -> str {
+    let piece: view str = src[from..to]
+    piece.to_owned()
+}
+
+/// JSON string literal for `text`.
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    out.push_byte('"')
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b < 32u8 {
+            out.push_str("\\u0001")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn punct_at(src: str, i: u64) -> str {
+    let all: Vec<str> = [
+        "===", "!==", "...", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--", "?.",
+        "(", ")", "{", "}", "[", "]", ".", ",", ";", ":", "=", "+", "-", "*", "/", "<", ">", "!",
+    ]
+    for p in all {
+        if i + p.len() <= src.len() && part(src, i, i + p.len()) == p { return p.clone() }
+    }
+    ""
+}
+
+/// Splits the source into tokens. Returns an empty string, or why the program is refused.
+priv fn lex(src: str, mut out: Vec<Token>) -> str {
+    // JavaScript ends lines at U+2028 and U+2029 too, which would end a comment early.
+    for k in 0u64..src.len() {
+        if src.byte(k) == 226u8 && peek(src, k + 1) == 128u8 && (peek(src, k + 2) == 168u8 || peek(src, k + 2) == 169u8) {
+            return "unusual line separator"
+        }
+    }
+    let i: u64 = 0
+    let newline = false
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' {
+            newline = true
+            i += 1
+        } else if b == ' ' || b == '\t' {
+            i += 1
+        } else if b == '/' && peek(src, i + 1) == '/' {
+            while i < src.len() && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
+        } else if b == '/' && peek(src, i + 1) == '*' {
+            i += 2
+            let closed = false
+            while i < src.len() && !closed {
+                if src.byte(i) == '*' && peek(src, i + 1) == '/' {
+                    closed = true
+                    i += 2
+                } else {
+                    if src.byte(i) == '\n' || src.byte(i) == '\r' { newline = true }
+                    i += 1
+                }
+            }
+            if !closed { return "unclosed comment" }
+        } else if b == '"' || b == '\'' {
+            i += 1
+            let text = std.bytes.Bytes.with_capacity(32)
+            let closed = false
+            while i < src.len() && !closed {
+                let c = src.byte(i)
+                if c == b {
+                    closed = true
+                    i += 1
+                } else if c == '\n' || c == '\r' {
+                    return "line break inside a string"
+                } else if c < 32u8 && c != '\t' {
+                    // These cannot be passed on faithfully, so the policy would judge different text.
+                    return "control character inside a string"
+                } else if c == '\\' {
+                    let e = peek(src, i + 1)
+                    if e == 'n' {
+                        text.push_byte('\n')
+                    } else if e == 't' {
+                        text.push_byte('\t')
+                    } else if e == 'r' {
+                        text.push_byte('\r')
+                    } else if e == '\\' || e == '"' || e == '\'' {
+                        text.push_byte(e)
+                    } else {
+                        return "unsupported string escape"
+                    }
+                    i += 2
+                } else {
+                    text.push_byte(c)
+                    i += 1
+                }
+            }
+            if !closed { return "unclosed string" }
+            out.push(Token { kind: .Text, text: std.text.from_utf8_lossy(text.view_of()), newline_before: newline })
+            newline = false
+        } else if is_name_start(b) {
+            let from = i
+            while i < src.len() && (is_name_start(src.byte(i)) || is_digit(src.byte(i))) { i += 1 }
+            out.push(Token { kind: .Name, text: part(src, from, i), newline_before: newline })
+            newline = false
+        } else if is_digit(b) {
+            let from = i
+            while i < src.len() && is_digit(src.byte(i)) { i += 1 }
+            if b == '0' && i > from + 1 { return "number with a leading zero" }
+            if peek(src, i) == '.' && is_digit(peek(src, i + 1)) {
+                i += 1
+                while i < src.len() && is_digit(src.byte(i)) { i += 1 }
+            }
+            if is_name_start(peek(src, i)) { return "unsupported number" }
+            out.push(Token { kind: .Number, text: part(src, from, i), newline_before: newline })
+            newline = false
+        } else {
+            let p = punct_at(src, i)
+            if p.is_empty() { return "unsupported character" }
+            if p == "++" || p == "--" || p == "..." || p == "?." { return "unsupported operator ${p}" }
+            i += p.len()
+            out.push(Token { kind: .Punct, text: p, newline_before: newline })
+            newline = false
+        }
+    }
+    out.push(Token { kind: .End, text: "", newline_before: true })
+    ""
+}
+
+priv fn has(list: Vec<str>, want: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == want { return true }
+    }
+    false
+}
+
+priv fn text_at(p: Parser, ahead: u64) -> str {
+    let i = p.at + ahead
+    if i < p.tokens.len() { p.tokens[i].text.clone() } else { "" }
+}
+
+priv fn is_punct(p: Parser, ahead: u64, want: str) -> bool {
+    let i = p.at + ahead
+    if i >= p.tokens.len() { return false }
+    match p.tokens[i].kind {
+        .Punct => p.tokens[i].text == want,
+        _ => false,
+    }
+}
+
+priv fn is_name(p: Parser, ahead: u64) -> bool {
+    let i = p.at + ahead
+    if i >= p.tokens.len() { return false }
+    match p.tokens[i].kind {
+        .Name => true,
+        _ => false,
+    }
+}
+
+priv fn is_end(p: Parser) -> bool {
+    match p.tokens[p.at].kind {
+        .End => true,
+        _ => false,
+    }
+}
+
+priv fn refuse(mut p: Parser, why: str) -> Val {
+    if p.error.is_empty() { p.error = why.clone() }
+    p.at = p.tokens.len() - 1
+    Val { literal: false, json: "null" }
+}
+
+priv fn expect(mut p: Parser, want: str) {
+    if is_punct(p, 0, want) {
+        p.at += 1
+    } else {
+        let _ = refuse(mut p, "expected ${want}")
+    }
+}
+
+priv fn is_reserved(name: str) -> bool {
+    name == "tools" || name == "console" || name == "await" || name == "const" || name == "constructor" || name == "prototype" || name == "true" || name == "false" || name == "null" || name.starts_with("__")
+}
+
+priv fn is_safe_method(name: str) -> bool {
+    name == "filter" || name == "map" || name == "includes" || name == "endsWith" || name == "startsWith" || name == "slice" || name == "join" || name == "split" || name == "trim" || name == "toLowerCase" || name == "some" || name == "every" || name == "find"
+}
+
+priv fn unknown() -> Val {
+    Val { literal: false, json: "null" }
+}
+
+priv fn known(json: str) -> Val {
+    Val { literal: true, json: json.clone() }
+}
+
+priv fn expression(mut p: Parser) -> Val {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { return refuse(mut p, "program is nested too deeply") }
+    let value = unary(mut p)
+    while is_punct(p, 0, "+") || is_punct(p, 0, "-") || is_punct(p, 0, "*") || is_punct(p, 0, "/") || is_punct(p, 0, "===") || is_punct(p, 0, "!==") || is_punct(p, 0, "==") || is_punct(p, 0, "!=") || is_punct(p, 0, "<") || is_punct(p, 0, ">") || is_punct(p, 0, "<=") || is_punct(p, 0, ">=") || is_punct(p, 0, "&&") || is_punct(p, 0, "||") || is_punct(p, 0, "??") {
+        p.at += 1
+        let _ = unary(mut p)
+        value = unknown()
+    }
+    p.depth -= 1
+    value
+}
+
+priv fn unary(mut p: Parser) -> Val {
+    if is_punct(p, 0, "!") || is_punct(p, 0, "-") {
+        p.at += 1
+        p.depth += 1
+        if p.depth > MAX_DEPTH { return refuse(mut p, "program is nested too deeply") }
+        let _ = unary(mut p)
+        p.depth -= 1
+        return unknown()
+    }
+    postfix(mut p)
+}
+
+priv fn postfix(mut p: Parser) -> Val {
+    let value = primary(mut p)
+    while p.error.is_empty() && (is_punct(p, 0, ".") || is_punct(p, 0, "[")) {
+        if is_punct(p, 0, "[") {
+            p.at += 1
+            match p.tokens[p.at].kind {
+                .Number => { p.at += 1 },
+                _ => return refuse(mut p, "only a number may be used inside []"),
+            }
+            expect(mut p, "]")
+        } else {
+            p.at += 1
+            if !is_name(p, 0) { return refuse(mut p, "expected a property name") }
+            let name = text_at(p, 0)
+            p.at += 1
+            if name == "constructor" || name == "prototype" || name.starts_with("__") {
+                return refuse(mut p, "property ${name} is not allowed")
+            }
+            if is_punct(p, 0, "(") {
+                if !is_safe_method(name) { return refuse(mut p, "method ${name} is not allowed") }
+                arguments(mut p)
+            }
+        }
+        value = unknown()
+    }
+    value
+}
+
+/// Method arguments: values, or a one-parameter arrow function that cannot call tools.
+priv fn arguments(mut p: Parser) {
+    expect(mut p, "(")
+    while p.error.is_empty() && !is_punct(p, 0, ")") {
+        let bracketed = is_punct(p, 0, "(") && is_name(p, 1) && is_punct(p, 2, ")") && is_punct(p, 3, "=>")
+        if bracketed || (is_name(p, 0) && is_punct(p, 1, "=>")) {
+            if bracketed { p.at += 1 }
+            let param = text_at(p, 0)
+            if is_reserved(param) || has(p.names, param) {
+                let _ = refuse(mut p, "parameter ${param} is not allowed")
+                return
+            }
+            p.at += if bracketed { 3u64 } else { 2u64 }
+            p.names.push(param)
+            p.values.push("null")
+            p.literal.push(false)
+            let outer = p.in_lambda
+            p.in_lambda = true
+            let _ = expression(mut p)
+            p.in_lambda = outer
+            let _ = p.names.pop() ?? ""
+            let _ = p.values.pop() ?? ""
+            let _ = p.literal.pop() ?? false
+        } else {
+            let _ = expression(mut p)
+        }
+        if !is_punct(p, 0, ")") { expect(mut p, ",") }
+    }
+    expect(mut p, ")")
+}
+
+priv fn primary(mut p: Parser) -> Val {
+    let text = text_at(p, 0)
+    match p.tokens[p.at].kind {
+        .Text => {
+            p.at += 1
+            known(quoted(text))
+        },
+        .Number => {
+            p.at += 1
+            known(text)
+        },
+        .Name => {
+            p.at += 1
+            if text == "true" || text == "false" || text == "null" { return known(text) }
+            if text == "await" { return tool_call(mut p) }
+            if text == "tools" { return refuse(mut p, "a tool may only be used as: await tools.name({...})") }
+            for i in 0u64..p.names.len() {
+                if p.names[i] == text {
+                    return Val { literal: p.literal[i], json: p.values[i].clone() }
+                }
+            }
+            refuse(mut p, "unknown name ${text}")
+        },
+        .Punct => {
+            if text == "{" { return object(mut p) }
+            if text == "[" { return array(mut p) }
+            if text == "(" {
+                p.at += 1
+                let inner = expression(mut p)
+                expect(mut p, ")")
+                return inner
+            }
+            refuse(mut p, "unsupported syntax at ${text}")
+        },
+        .End => refuse(mut p, "the program ends too early"),
+    }
+}
+
+priv fn array(mut p: Parser) -> Val {
+    p.at += 1
+    let json = "["
+    let literal = true
+    let count: u64 = 0
+    while p.error.is_empty() && !is_punct(p, 0, "]") {
+        let item = expression(mut p)
+        literal = literal && item.literal
+        json = if count == 0 { "${json}${item.json}" } else { "${json},${item.json}" }
+        count += 1
+        if !is_punct(p, 0, "]") { expect(mut p, ",") }
+    }
+    expect(mut p, "]")
+    Val { literal: literal, json: "${json}]" }
+}
+
+priv fn object(mut p: Parser) -> Val {
+    p.at += 1
+    let json = "{"
+    let literal = true
+    let count: u64 = 0
+    let keys: Vec<str> = []
+    while p.error.is_empty() && !is_punct(p, 0, "}") {
+        let key = text_at(p, 0)
+        let shorthand = false
+        match p.tokens[p.at].kind {
+            .Name => { shorthand = !is_punct(p, 1, ":") },
+            .Text => {},
+            _ => return refuse(mut p, "unsupported object key"),
+        }
+        if key.starts_with("__") || key == "constructor" || key == "prototype" || has(keys, key) {
+            return refuse(mut p, "object key ${key} is not allowed")
+        }
+        keys.push(key.clone())
+        let item = if shorthand {
+            expression(mut p)
+        } else {
+            p.at += 1
+            expect(mut p, ":")
+            expression(mut p)
+        }
+        literal = literal && item.literal
+        let pair = "${quoted(key)}:${item.json}"
+        json = if count == 0 { "${json}${pair}" } else { "${json},${pair}" }
+        count += 1
+        if !is_punct(p, 0, "}") { expect(mut p, ",") }
+    }
+    expect(mut p, "}")
+    Val { literal: literal, json: "${json}}" }
+}
+
+/// After `await`: `tools.name({...})`, whose whole argument must be written in the program.
+priv fn tool_call(mut p: Parser) -> Val {
+    if p.in_lambda { return refuse(mut p, "tools cannot be called inside a function") }
+    if text_at(p, 0) != "tools" || !is_punct(p, 1, ".") || !is_name(p, 2) {
+        return refuse(mut p, "await may only be used on tools.name(...)")
+    }
+    let tool = text_at(p, 2)
+    if tool == "constructor" || tool == "prototype" || tool.starts_with("__") {
+        return refuse(mut p, "tool ${tool} is not allowed")
+    }
+    p.at += 3
+    expect(mut p, "(")
+    let args = if is_punct(p, 0, ")") { known("{}") } else { expression(mut p) }
+    expect(mut p, ")")
+    if !p.error.is_empty() { return unknown() }
+    if !args.literal {
+        return refuse(mut p, "${tool}: its argument is only known while the program runs")
+    }
+    if !args.json.starts_with("{") { return refuse(mut p, "${tool}: the argument must be an object") }
+    p.calls.push("{\"tool\":${quoted(tool)},\"args\":${args.json}}")
+    unknown()
+}
+
+priv fn statement(mut p: Parser) {
+    if text_at(p, 0) == "const" && is_name(p, 0) {
+        p.at += 1
+        let name = text_at(p, 0)
+        if !is_name(p, 0) || is_reserved(name) || has(p.names, name) {
+            let _ = refuse(mut p, "cannot declare ${name}")
+            return
+        }
+        p.at += 1
+        expect(mut p, "=")
+        let value = expression(mut p)
+        p.names.push(name)
+        p.literal.push(value.literal)
+        p.values.push(value.json.clone())
+    } else if text_at(p, 0) == "console" {
+        if !is_punct(p, 1, ".") || text_at(p, 2) != "log" || !is_punct(p, 3, "(") {
+            let _ = refuse(mut p, "only console.log is allowed on console")
+            return
+        }
+        p.at += 3
+        arguments(mut p)
+    } else {
+        let _ = expression(mut p)
+    }
+}
+
+/// Returns `{"ok":true,"calls":[...]}` or `{"ok":false,"error":"..."}`.
+priv fn check(source: str) -> str {
+    if source.len() > MAX_SOURCE { return "{\"ok\":false,\"error\":\"program is too long\"}" }
+    let tokens: Vec<Token> = []
+    let problem = lex(source, mut tokens)
+    if !problem.is_empty() { return "{\"ok\":false,\"error\":${quoted(problem)}}" }
+    let p = Parser { tokens: tokens, at: 0, names: [], values: [], literal: [], calls: [], error: "", depth: 0, in_lambda: false }
+    while p.error.is_empty() && !is_end(p) {
+        if is_punct(p, 0, ";") {
+            p.at += 1
+            continue
+        }
+        statement(mut p)
+        // A "(" continues the previous line in JavaScript, so it never starts a new statement.
+        if p.error.is_empty() && !is_end(p) && !is_punct(p, 0, ";") && (is_punct(p, 0, "(") || !p.tokens[p.at].newline_before) {
+            let _ = refuse(mut p, "unsupported syntax at ${text_at(p, 0)}")
+        }
+    }
+    if !p.error.is_empty() { return "{\"ok\":false,\"error\":${quoted(p.error)}}" }
+    let calls = std.text.join(p.calls, ",")
+    "{\"ok\":true,\"calls\":[${calls}]}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let source = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+            std.sys.Stdio.write_out(check(source))?
+            0
+        } catch {
+            _ => 2,
+        }
+    }
+}
