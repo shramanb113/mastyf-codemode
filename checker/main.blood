@@ -1,6 +1,10 @@
 /// Reads a program on stdin and prints, as JSON, every tool call it will make with its exact
 /// arguments. It understands a small slice of TypeScript and refuses everything else, so an
 /// unknown construct can never hide a call.
+///
+/// With `--runtime`, a call's argument may also depend on values known only while the program runs,
+/// such as an earlier call's result. Such a call is listed with `"args":null`, and whoever runs the
+/// program must judge the real arguments at the moment of the call.
 namespace codemode
 
 priv const MAX_SOURCE: u64 = 20000
@@ -36,6 +40,7 @@ priv struct Parser {
     error: str,
     depth: u64,
     in_lambda: bool,
+    runtime: bool,
 }
 
 priv fn is_name_start(b: u8) -> bool {
@@ -440,14 +445,17 @@ priv fn tool_call(mut p: Parser) -> Val {
     }
     p.at += 3
     expect(mut p, "(")
+    let written_as_object = is_punct(p, 0, "{")
     let args = if is_punct(p, 0, ")") { known("{}") } else { expression(mut p) }
     expect(mut p, ")")
     if !p.error.is_empty() { return unknown() }
-    if !args.literal {
+    if !args.literal && !p.runtime {
         return refuse(mut p, "${tool}: its argument is only known while the program runs")
     }
-    if !args.json.starts_with("{") { return refuse(mut p, "${tool}: the argument must be an object") }
-    p.calls.push("{\"tool\":${quoted(tool)},\"args\":${args.json}}")
+    let is_object = if args.literal { args.json.starts_with("{") } else { written_as_object }
+    if !is_object { return refuse(mut p, "${tool}: the argument must be an object") }
+    let listed = if args.literal { args.json.clone() } else { "null" }
+    p.calls.push("{\"tool\":${quoted(tool)},\"args\":${listed}}")
     unknown()
 }
 
@@ -478,12 +486,12 @@ priv fn statement(mut p: Parser) {
 }
 
 /// Returns `{"ok":true,"calls":[...]}` or `{"ok":false,"error":"..."}`.
-priv fn check(source: str) -> str {
+priv fn check(source: str, runtime: bool) -> str {
     if source.len() > MAX_SOURCE { return "{\"ok\":false,\"error\":\"program is too long\"}" }
     let tokens: Vec<Token> = []
     let problem = lex(source, mut tokens)
     if !problem.is_empty() { return "{\"ok\":false,\"error\":${quoted(problem)}}" }
-    let p = Parser { tokens: tokens, at: 0, names: [], values: [], literal: [], calls: [], error: "", depth: 0, in_lambda: false }
+    let p = Parser { tokens: tokens, at: 0, names: [], values: [], literal: [], calls: [], error: "", depth: 0, in_lambda: false, runtime: runtime }
     while p.error.is_empty() && !is_end(p) {
         if is_punct(p, 0, ";") {
             p.at += 1
@@ -504,7 +512,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let source = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
-            std.sys.Stdio.write_out(check(source))?
+            let runtime = (std.sys.Env.arg(0) ?? "") == "--runtime"
+            std.sys.Stdio.write_out(check(source, runtime))?
             0
         } catch {
             _ => 2,

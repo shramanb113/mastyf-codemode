@@ -56,7 +56,7 @@ Read that last number carefully. Of the 15 programs the gate blocked, **13 were 
 - **It fails closed.** Unknown syntax, a crashed checker or a timeout all mean block.
 - **One bad call blocks the whole program**, before any of it runs.
 
-Use it when your agent's programs make calls with fixed arguments and then filter or print the results. Don't use it if your programs need to pass one call's result into another, or loop over calls. Those are refused.
+Use it when your agent's programs make calls with fixed arguments and then filter or print the results. Don't use it if your programs need to pass one call's result into another, or loop over calls. Those are refused. To pass results along, [runtime/](runtime/) runs the program and judges each call as it happens.
 
 ## How it works
 
