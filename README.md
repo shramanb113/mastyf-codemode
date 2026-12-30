@@ -12,6 +12,8 @@ program  ->  checker (written in Blood)  ->  list of calls  ->  Mastyf PolicyEng
 
 > Experimental, and not affiliated with or endorsed by the Mastyf project.
 
+![Four programs: Mastyf's default blocks all of them; with the gate, two harmless ones pass and two harmful ones are blocked](docs/demo.gif)
+
 ## The one minute version
 
 **The problem.** In code mode, an agent writes one TypeScript program instead of calling tools one by one. With Mastyf you then have two options:
