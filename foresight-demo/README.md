@@ -61,3 +61,5 @@ To try your own programs, edit `scenarios.json`. `seen` is what the agent had al
 ## License
 
 Apache-2.0, like the rest of this repository. Keep the credit in [NOTICE](../NOTICE).
+
+`mastyf-logo.png` is Mastyf's logo. It belongs to Mastyf, is not covered by this license, and is used here only to name their product.
